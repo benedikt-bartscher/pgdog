@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Reverse,
+    ptr,
     sync::{
         Arc, Once,
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
@@ -550,6 +551,15 @@ impl LoadBalancer {
         // Let labeled requests use banned targets when no unbanned replica remains.
         let ignore_ban = request.label.is_some() && !has_unbanned_replica(&candidates);
 
+        // If every target fails, lift only the bans this request saw when selecting
+        // its candidates or placed itself. A ban placed meanwhile, e.g. by the monitor
+        // while this request waited for a connection, is newer than its view.
+        let mut liftable: Targets = candidates
+            .iter()
+            .copied()
+            .filter(|target| target.ban.banned())
+            .collect();
+
         // Exclude banned targets from balancing unless they are needed as a fallback.
         let mut healthy: Targets = candidates
             .iter()
@@ -615,14 +625,30 @@ impl LoadBalancer {
                     return Err(Error::Offline);
                 }
                 Err(err) => {
-                    if bannable {
-                        target.ban.ban(err, target.pool.config().ban_timeout);
+                    if bannable && target.ban.ban(err, target.pool.config().ban_timeout) {
+                        liftable.push(target);
                     }
                 }
             }
         }
 
-        candidates
+        // Bans placed while this request waited can make other targets eligible,
+        // e.g. the primary with `include_primary_if_replica_banned`.
+        if healthy.iter().any(|target| target.ban.banned()) {
+            let fallback = self.select(request).await.unwrap_or_default();
+
+            for target in fallback.iter().filter(|target| {
+                !target.ban.banned() && !candidates.iter().any(|tried| ptr::eq(*tried, **target))
+            }) {
+                match target.pool.get(request).await {
+                    Ok(conn) => return Ok(conn),
+                    Err(Error::Offline) => return Err(Error::Offline),
+                    Err(_) => (),
+                }
+            }
+        }
+
+        liftable
             .iter()
             .for_each(|target| target.ban.unban(true, UnbanReason::AllTargetsBanned));
 

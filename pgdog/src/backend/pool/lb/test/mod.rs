@@ -1286,6 +1286,78 @@ async fn test_include_primary_if_replica_banned_with_ban() {
 }
 
 #[tokio::test]
+async fn test_read_falls_back_to_primary_when_replica_banned_during_checkout() {
+    let primary = Pool::new(&create_test_pool_config("127.0.0.1", 5432));
+    // Nothing listens on port 1, so checkouts from the replica time out.
+    let replica_configs = [create_test_pool_config("127.0.0.1", 1)];
+
+    let lb = test_lb()
+        .primary(primary)
+        .configs(&replica_configs)
+        .rw_split(ReadWriteSplit::IncludePrimaryIfReplicaBanned)
+        .build();
+    lb.targets.iter().for_each(|target| target.pool.launch());
+    let replica = &lb.targets[0];
+    let request = LbRequest::default();
+
+    // The read selects only the replica, which gets banned (like the monitor
+    // does) while the read waits for a connection.
+    let (conn, _) = tokio::join!(lb.get(&request), async {
+        sleep(Duration::from_millis(100)).await;
+        replica.ban.ban(Error::PoolUnhealthy, Duration::MAX);
+    });
+
+    assert_eq!(conn.unwrap().pool.id(), lb.primary().unwrap().id());
+    assert!(replica.ban.banned(), "read lifted the replica ban");
+
+    lb.shutdown();
+}
+
+#[tokio::test]
+async fn test_failed_read_keeps_ban_placed_during_checkout() {
+    // Nothing listens on port 1, so neither the replica nor the primary can serve.
+    let primary = Pool::new(&create_test_pool_config("127.0.0.1", 1));
+    let replica_configs = [create_test_pool_config("127.0.0.1", 1)];
+
+    let lb = test_lb()
+        .primary(primary)
+        .configs(&replica_configs)
+        .rw_split(ReadWriteSplit::IncludePrimaryIfReplicaBanned)
+        .build();
+    lb.targets.iter().for_each(|target| target.pool.launch());
+    let replica = &lb.targets[0];
+    let request = LbRequest::default();
+
+    let (result, _) = tokio::join!(lb.get(&request), async {
+        sleep(Duration::from_millis(100)).await;
+        replica.ban.ban(Error::PoolUnhealthy, Duration::MAX);
+    });
+
+    assert!(matches!(result, Err(Error::AllReplicasDown)), "{result:?}");
+    assert!(replica.ban.banned(), "read lifted a ban it did not place");
+
+    lb.shutdown();
+}
+
+#[tokio::test]
+async fn test_failed_read_lifts_bans_it_placed() {
+    // Nothing listens on port 1: the read bans both replicas, then has nowhere left to go.
+    let configs = [
+        create_test_pool_config("127.0.0.1", 1),
+        create_test_pool_config("127.0.0.1", 1),
+    ];
+    let lb = test_lb().configs(&configs).build();
+    lb.targets.iter().for_each(|target| target.pool.launch());
+
+    let result = lb.get(&LbRequest::default()).await;
+
+    assert!(matches!(result, Err(Error::AllReplicasDown)), "{result:?}");
+    assert!(lb.targets.iter().all(|target| !target.ban.banned()));
+
+    lb.shutdown();
+}
+
+#[tokio::test]
 async fn test_has_replicas_with_replicas() {
     let replicas = setup_test_replicas();
 
