@@ -1,5 +1,5 @@
 //! Server address.
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 
 use pgdog_config::Role;
 use pgdog_config::users::PasswordKind;
@@ -11,7 +11,7 @@ use crate::backend::Error;
 use crate::backend::auth::{azure_workload_identity, rds_iam, vault};
 use crate::backend::pool::dns_cache::DnsCache;
 use crate::backend::pool::token_cache::TokenCache;
-use crate::config::{Database, ServerAuth, ServerTls, User, config};
+use crate::config::{Database, ServerAuth, ServerTls, User};
 
 /// Server address.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, Eq, Hash)]
@@ -167,19 +167,8 @@ impl Address {
     /// You should use this address to connect to the database.
     ///
     pub(crate) async fn addr(&self) -> Result<SocketAddr, Error> {
-        let dns_cache_override_enabled = config().config.general.dns_ttl().is_some();
-
-        if dns_cache_override_enabled {
-            let ip = DnsCache::global().resolve(&self.host).await?;
-            return Ok(SocketAddr::new(ip, self.port));
-        }
-
-        let addr_str = format!("{}:{}", self.host, self.port);
-        let mut socket_addrs = addr_str.to_socket_addrs()?;
-
-        socket_addrs
-            .next()
-            .ok_or_else(|| Error::DnsResolutionFailed(self.host.clone()))
+        let ip = DnsCache::global().resolve(&self.host).await?;
+        Ok(SocketAddr::new(ip, self.port))
     }
 
     /// A replacement for [`PartialEq`] which accounts for
@@ -761,6 +750,33 @@ mod test {
             cache.cached_ip_for_testing(hostname),
             Some(socket_addr.ip())
         );
+    }
+
+    #[tokio::test]
+    async fn test_addr_uses_async_resolver_without_dns_ttl() {
+        let cache = DnsCache::global();
+        let hostname = "localhost";
+
+        let mut test_config = (*config::config()).clone();
+        test_config.config.general.dns_ttl = None;
+        config::set(test_config).expect("unset dns_ttl");
+        cache.clear_cache_for_testing();
+
+        let addr = Address {
+            host: hostname.into(),
+            port: 15432,
+            ..Address::new_test()
+        };
+
+        let socket_addr = addr.addr().await.expect("resolve address");
+
+        assert_eq!(socket_addr.port(), addr.port);
+        // Resolved by the cache's async resolver, but never served from the cache.
+        assert_eq!(
+            cache.resolved_ip_for_testing(hostname),
+            Some(socket_addr.ip())
+        );
+        assert_eq!(cache.cached_ip_for_testing(hostname), None);
     }
 
     #[test]

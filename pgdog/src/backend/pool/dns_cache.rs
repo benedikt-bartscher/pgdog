@@ -1,9 +1,9 @@
 //! DNS cache for backend server hostnames.
 //!
-//! PgDog uses this cache when `general.dns_ttl` is configured. Cached hostname
-//! entries are reused until the configured TTL expires; a TTL of zero disables
-//! hostname cache hits so callers resolve DNS on every request. IP literals are
-//! returned directly and are not stored in the cache.
+//! PgDog resolves backend hostnames through this cache. Cached hostname entries
+//! are reused until `general.dns_ttl` expires; without `dns_ttl`, or with a TTL
+//! of zero, hostname cache hits are disabled so callers resolve DNS on every
+//! request. IP literals are returned directly and are not stored in the cache.
 
 use hickory_resolver::{TokioResolver, config::LookupIpStrategy};
 use once_cell::sync::Lazy;
@@ -57,7 +57,13 @@ impl DnsCache {
     pub(crate) fn new() -> Self {
         // Initialize the Resolver with system config (e.g., /etc/resolv.conf on Unix)
         let mut builder = TokioResolver::builder_tokio().unwrap();
-        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4thenIpv6;
+        let options = builder.options_mut();
+        options.ip_strategy = LookupIpStrategy::Ipv4thenIpv6;
+        // `dns_ttl` is the only cache. The resolver's own cache keeps answers for
+        // their record TTL: without `dns_ttl` that would add caching, and with it
+        // a `dns_ttl` shorter than the record TTL would not take effect.
+        options.positive_max_ttl = Some(Duration::ZERO);
+        options.negative_max_ttl = Some(Duration::ZERO);
         let resolver = builder.build().unwrap();
 
         DnsCache {
@@ -78,13 +84,9 @@ impl DnsCache {
 }
 
 impl DnsCache {
-    /// Get the DNS refresh interval.
+    /// Get the DNS refresh interval. Without `dns_ttl`, entries are never reused.
     fn ttl() -> Duration {
-        config()
-            .config
-            .general
-            .dns_ttl()
-            .unwrap_or(Duration::from_secs(60)) // INVARIANT: We don't call [`DnsCache::resolve`] unless the DNS ttl is set.
+        config().config.general.dns_ttl().unwrap_or_default()
     }
 
     /// Get IP address from cache only.
@@ -149,6 +151,10 @@ impl DnsCache {
     pub(crate) fn cached_ip_for_testing(&self, hostname: &str) -> Option<IpAddr> {
         self.get_cached_ip(hostname)
     }
+
+    pub(crate) fn resolved_ip_for_testing(&self, hostname: &str) -> Option<IpAddr> {
+        self.cache.read().get(hostname).map(|entry| entry.ip)
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +165,12 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use tokio::time::Instant;
     use tokio::time::timeout;
+
+    fn set_dns_ttl(dns_ttl: Option<u64>) {
+        let mut updated = (*config()).clone();
+        updated.config.general.dns_ttl = dns_ttl;
+        crate::config::set(updated).expect("set dns_ttl");
+    }
 
     #[tokio::test]
     async fn resolve_returns_ip_address_directly() {
@@ -175,6 +187,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_cached_ip_returns_fresh_entry() {
+        set_dns_ttl(Some(60_000));
         let cache = DnsCache::new();
         let hostname = "cached.example";
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
@@ -203,6 +216,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_uses_cached_ip_before_entry_expires() {
+        set_dns_ttl(Some(60_000));
         let cache = DnsCache::new();
         let hostname = "cached.invalid";
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
@@ -253,6 +267,18 @@ mod tests {
             result.is_err(),
             "expired cache entry should force DNS resolution"
         );
+    }
+
+    #[test]
+    fn get_cached_ip_ignores_entry_without_dns_ttl() {
+        set_dns_ttl(None);
+        let cache = DnsCache::new();
+        let hostname = "no-ttl.example";
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+
+        cache.cache_ip(hostname, ip);
+
+        assert_eq!(cache.get_cached_ip(hostname), None);
     }
 
     #[test]
